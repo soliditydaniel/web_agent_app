@@ -1,4 +1,4 @@
-# 3-thread DeepSeek contract auditor
+# DeepSeek contract auditor
 
 Python worker that repeatedly:
 
@@ -6,9 +6,15 @@ Python worker that repeatedly:
 2. Creates `{chain_id}_{address}`
 3. Downloads source with `https://api.cowboy.center/newmcp`
 4. Opens a new `https://chat.deepseek.com/` tab for that audit
-5. Saves `AUDIT_REPORT.md`, closes the tab, and POSTs the callback
+5. Saves `AUDIT_REPORT.md`, posts the report to Slack, closes the tab, and POSTs the callback
 
-Three threads run this loop. Each thread opens its own DeepSeek tab for every audit and closes that tab when the audit finishes. If `get_contract` fails, that thread waits 5 minutes and retries.
+One worker thread runs this loop by default. Each thread opens its own DeepSeek tab for every audit and closes that tab when the audit finishes. If `get_contract` fails, that thread waits 5 minutes and retries.
+
+To run multiple threads:
+
+```bash
+python3 main.py --threads 3
+```
 
 ## Setup
 
@@ -39,6 +45,24 @@ PLAYWRIGHT_CDP_URL=http://127.0.0.1:9222 python3 main.py
 python3 main.py --output-root /home/web-exp-app
 ```
 
+## Service
+
+Install and start the worker as a systemd service:
+
+```bash
+cp /home/web-exp-app/web-exp-audit.service /etc/systemd/system/web-exp-audit.service
+systemctl daemon-reload
+systemctl enable --now web-exp-audit.service
+```
+
+Useful commands:
+
+```bash
+systemctl status web-exp-audit.service
+journalctl -u web-exp-audit.service -f
+systemctl stop web-exp-audit.service
+```
+
 ## Per-job files
 
 ```text
@@ -64,4 +88,11 @@ The callback body is:
 
 ```json
 {"chain_id": 1, "address": "0x...", "audit": "...", "success": true}
+```
+
+After `AUDIT_REPORT.md` is written, the worker posts that report to Slack channel `C0D0CA7K2NR` unless the report ends with `Audit Result: SAFE` or `Audit Result: INCONCLUSIVE`. Credentials are read from `.env`:
+
+```text
+SLACK_BOT_TOKEN=...
+SLACK_CHANNEL_ID=C0D0CA7K2NR
 ```

@@ -5,3 +5,4 @@ venv/
 .browser-profile/
 .playwright-cdp
 *.log
+.env

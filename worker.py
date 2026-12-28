@@ -9,6 +9,7 @@ from pathlib import Path
 
 from assignment_api import AssignmentError, fetch_assignment, save_audit
 from deepseek_audit import DeepSeekAuditor
+from slack_notify import SlackNotifyError, extract_audit_result, post_audit_report, should_post_audit_to_slack
 from source_download import download_assignment_source, source_file_for_audit
 
 RETRY_WAIT_SECONDS = 5 * 60
@@ -87,6 +88,21 @@ def run_worker(
             report_path.write_text(audit_text, encoding="utf-8")
             success = True
             log(thread_name, f"saved {report_path}")
+            if should_post_audit_to_slack(audit_text):
+                try:
+                    post_audit_report(
+                        chain_id=chain_id,
+                        address=address,
+                        report_path=report_path,
+                        audit_text=audit_text,
+                        timeout=api_timeout,
+                    )
+                    log(thread_name, "posted audit report to Slack")
+                except SlackNotifyError as exc:
+                    log(thread_name, f"Slack post failed: {exc}")
+            else:
+                result = extract_audit_result(audit_text) or "UNKNOWN"
+                log(thread_name, f"skipped Slack post for Audit Result: {result}")
         except Exception as exc:
             success = False
             audit_text = audit_text or f"{type(exc).__name__}: {exc}"

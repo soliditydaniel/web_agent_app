@@ -1,0 +1,1037 @@
+pragma solidity >=0.7.0 <0.9.0;
+
+import "./base/ModuleManager.sol";
+import "./base/OwnerManager.sol";
+import "./base/FallbackManager.sol";
+import "./base/GuardManager.sol";
+import "./common/EtherPaymentFallback.sol";
+import "./common/Singleton.sol";
+import "./common/SignatureDecoder.sol";
+import "./common/SecuredTokenTransfer.sol";
+import "./common/StorageAccessible.sol";
+import "./interfaces/ISignatureValidator.sol";
+import "./external/GnosisSafeMath.sol";
+
+
+
+
+contract GnosisSafe is
+    EtherPaymentFallback,
+    Singleton,
+    ModuleManager,
+    OwnerManager,
+    SignatureDecoder,
+    SecuredTokenTransfer,
+    ISignatureValidatorConstants,
+    FallbackManager,
+    StorageAccessible,
+    GuardManager
+{
+    using GnosisSafeMath for uint256;
+
+    string public constant VERSION = "1.3.0";
+
+
+
+
+    bytes32 private constant DOMAIN_SEPARATOR_TYPEHASH = 0x47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218;
+
+
+
+
+    bytes32 private constant SAFE_TX_TYPEHASH = 0xbb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8;
+
+    event SafeSetup(address indexed initiator, address[] owners, uint256 threshold, address initializer, address fallbackHandler);
+    event ApproveHash(bytes32 indexed approvedHash, address indexed owner);
+    event SignMsg(bytes32 indexed msgHash);
+    event ExecutionFailure(bytes32 txHash, uint256 payment);
+    event ExecutionSuccess(bytes32 txHash, uint256 payment);
+
+    uint256 public nonce;
+    bytes32 private _deprecatedDomainSeparator;
+
+    mapping(bytes32 => uint256) public signedMessages;
+
+    mapping(address => mapping(bytes32 => uint256)) public approvedHashes;
+
+
+    constructor() {
+
+
+
+        threshold = 1;
+    }
+
+
+
+
+
+
+
+
+
+
+    function setup(
+        address[] calldata _owners,
+        uint256 _threshold,
+        address to,
+        bytes calldata data,
+        address fallbackHandler,
+        address paymentToken,
+        uint256 payment,
+        address payable paymentReceiver
+    ) external {
+
+        setupOwners(_owners, _threshold);
+        if (fallbackHandler != address(0)) internalSetFallbackHandler(fallbackHandler);
+
+        setupModules(to, data);
+
+        if (payment > 0) {
+
+
+            handlePayment(payment, 0, 1, paymentToken, paymentReceiver);
+        }
+        emit SafeSetup(msg.sender, _owners, _threshold, to, fallbackHandler);
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+    function execTransaction(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        Enum.Operation operation,
+        uint256 safeTxGas,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address payable refundReceiver,
+        bytes memory signatures
+    ) public payable virtual returns (bool success) {
+        bytes32 txHash;
+
+        {
+            bytes memory txHashData =
+                encodeTransactionData(
+
+                    to,
+                    value,
+                    data,
+                    operation,
+                    safeTxGas,
+
+                    baseGas,
+                    gasPrice,
+                    gasToken,
+                    refundReceiver,
+
+                    nonce
+                );
+
+            nonce++;
+            txHash = keccak256(txHashData);
+            checkSignatures(txHash, txHashData, signatures);
+        }
+        address guard = getGuard();
+        {
+            if (guard != address(0)) {
+                Guard(guard).checkTransaction(
+
+                    to,
+                    value,
+                    data,
+                    operation,
+                    safeTxGas,
+
+                    baseGas,
+                    gasPrice,
+                    gasToken,
+                    refundReceiver,
+
+                    signatures,
+                    msg.sender
+                );
+            }
+        }
+
+
+        require(gasleft() >= ((safeTxGas * 64) / 63).max(safeTxGas + 2500) + 500, "GS010");
+
+        {
+            uint256 gasUsed = gasleft();
+
+
+            success = execute(to, value, data, operation, gasPrice == 0 ? (gasleft() - 2500) : safeTxGas);
+            gasUsed = gasUsed.sub(gasleft());
+
+
+            require(success || safeTxGas != 0 || gasPrice != 0, "GS013");
+
+            uint256 payment = 0;
+            if (gasPrice > 0) {
+                payment = handlePayment(gasUsed, baseGas, gasPrice, gasToken, refundReceiver);
+            }
+            if (success) emit ExecutionSuccess(txHash, payment);
+            else emit ExecutionFailure(txHash, payment);
+        }
+        {
+            if (guard != address(0)) {
+                Guard(guard).checkAfterExecution(txHash, success);
+            }
+        }
+    }
+
+    function handlePayment(
+        uint256 gasUsed,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address payable refundReceiver
+    ) private returns (uint256 payment) {
+
+        address payable receiver = refundReceiver == address(0) ? payable(tx.origin) : refundReceiver;
+        if (gasToken == address(0)) {
+
+            payment = gasUsed.add(baseGas).mul(gasPrice < tx.gasprice ? gasPrice : tx.gasprice);
+            require(receiver.send(payment), "GS011");
+        } else {
+            payment = gasUsed.add(baseGas).mul(gasPrice);
+            require(transferToken(gasToken, receiver, payment), "GS012");
+        }
+    }
+
+
+    function checkSignatures(
+        bytes32 dataHash,
+        bytes memory data,
+        bytes memory signatures
+    ) public view {
+
+        uint256 _threshold = threshold;
+
+        require(_threshold > 0, "GS001");
+        checkNSignatures(dataHash, data, signatures, _threshold);
+    }
+
+
+    function checkNSignatures(
+        bytes32 dataHash,
+        bytes memory data,
+        bytes memory signatures,
+        uint256 requiredSignatures
+    ) public view {
+
+        require(signatures.length >= requiredSignatures.mul(65), "GS020");
+
+        address lastOwner = address(0);
+        address currentOwner;
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+        uint256 i;
+        for (i = 0; i < requiredSignatures; i++) {
+            (v, r, s) = signatureSplit(signatures, i);
+            if (v == 0) {
+
+
+                currentOwner = address(uint160(uint256(r)));
+
+
+
+
+                require(uint256(s) >= requiredSignatures.mul(65), "GS021");
+
+
+                require(uint256(s).add(32) <= signatures.length, "GS022");
+
+
+                uint256 contractSignatureLen;
+
+                assembly {
+                    contractSignatureLen := mload(add(add(signatures, s), 0x20))
+                }
+                require(uint256(s).add(32).add(contractSignatureLen) <= signatures.length, "GS023");
+
+
+                bytes memory contractSignature;
+
+                assembly {
+
+                    contractSignature := add(add(signatures, s), 0x20)
+                }
+                require(ISignatureValidator(currentOwner).isValidSignature(data, contractSignature) == EIP1271_MAGIC_VALUE, "GS024");
+            } else if (v == 1) {
+
+
+                currentOwner = address(uint160(uint256(r)));
+
+                require(msg.sender == currentOwner || approvedHashes[currentOwner][dataHash] != 0, "GS025");
+            } else if (v > 30) {
+
+
+                currentOwner = ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", dataHash)), v - 4, r, s);
+            } else {
+
+
+                currentOwner = ecrecover(dataHash, v, r, s);
+            }
+            require(currentOwner > lastOwner && owners[currentOwner] != address(0) && currentOwner != SENTINEL_OWNERS, "GS026");
+            lastOwner = currentOwner;
+        }
+    }
+
+
+
+
+
+
+
+
+
+
+    function requiredTxGas(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        Enum.Operation operation
+    ) external returns (uint256) {
+        uint256 startGas = gasleft();
+
+        require(execute(to, value, data, operation, gasleft()));
+        uint256 requiredGas = startGas - gasleft();
+
+        revert(string(abi.encodePacked(requiredGas)));
+    }
+
+
+    function approveHash(bytes32 hashToApprove) external {
+        require(owners[msg.sender] != address(0), "GS030");
+        approvedHashes[msg.sender][hashToApprove] = 1;
+        emit ApproveHash(hashToApprove, msg.sender);
+    }
+
+
+    function getChainId() public view returns (uint256) {
+        uint256 id;
+
+        assembly {
+            id := chainid()
+        }
+        return id;
+    }
+
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(DOMAIN_SEPARATOR_TYPEHASH, getChainId(), this));
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+    function encodeTransactionData(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        Enum.Operation operation,
+        uint256 safeTxGas,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address refundReceiver,
+        uint256 _nonce
+    ) public view returns (bytes memory) {
+        bytes32 safeTxHash =
+            keccak256(
+                abi.encode(
+                    SAFE_TX_TYPEHASH,
+                    to,
+                    value,
+                    keccak256(data),
+                    operation,
+                    safeTxGas,
+                    baseGas,
+                    gasPrice,
+                    gasToken,
+                    refundReceiver,
+                    _nonce
+                )
+            );
+        return abi.encodePacked(bytes1(0x19), bytes1(0x01), domainSeparator(), safeTxHash);
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+    function getTransactionHash(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        Enum.Operation operation,
+        uint256 safeTxGas,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address refundReceiver,
+        uint256 _nonce
+    ) public view returns (bytes32) {
+        return keccak256(encodeTransactionData(to, value, data, operation, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, _nonce));
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+import "../common/Enum.sol";
+
+
+
+contract Executor {
+    function execute(
+        address to,
+        uint256 value,
+        bytes memory data,
+        Enum.Operation operation,
+        uint256 txGas
+    ) internal returns (bool success) {
+        if (operation == Enum.Operation.DelegateCall) {
+
+            assembly {
+                success := delegatecall(txGas, to, add(data, 0x20), mload(data), 0, 0)
+            }
+        } else {
+
+            assembly {
+                success := call(txGas, to, value, add(data, 0x20), mload(data), 0, 0)
+            }
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+import "../common/SelfAuthorized.sol";
+
+
+
+contract FallbackManager is SelfAuthorized {
+    event ChangedFallbackHandler(address handler);
+
+
+    bytes32 internal constant FALLBACK_HANDLER_STORAGE_SLOT = 0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5;
+
+    function internalSetFallbackHandler(address handler) internal {
+        bytes32 slot = FALLBACK_HANDLER_STORAGE_SLOT;
+
+        assembly {
+            sstore(slot, handler)
+        }
+    }
+
+
+
+
+
+    function setFallbackHandler(address handler) public authorized {
+        internalSetFallbackHandler(handler);
+        emit ChangedFallbackHandler(handler);
+    }
+
+
+    fallback() external {
+        bytes32 slot = FALLBACK_HANDLER_STORAGE_SLOT;
+
+        assembly {
+            let handler := sload(slot)
+            if iszero(handler) {
+                return(0, 0)
+            }
+            calldatacopy(0, 0, calldatasize())
+
+
+            mstore(calldatasize(), shl(96, caller()))
+
+            let success := call(gas(), handler, 0, 0, add(calldatasize(), 20), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(success) {
+                revert(0, returndatasize())
+            }
+            return(0, returndatasize())
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+import "../common/Enum.sol";
+import "../common/SelfAuthorized.sol";
+
+interface Guard {
+    function checkTransaction(
+        address to,
+        uint256 value,
+        bytes memory data,
+        Enum.Operation operation,
+        uint256 safeTxGas,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address payable refundReceiver,
+        bytes memory signatures,
+        address msgSender
+    ) external;
+
+    function checkAfterExecution(bytes32 txHash, bool success) external;
+}
+
+
+
+contract GuardManager is SelfAuthorized {
+    event ChangedGuard(address guard);
+
+    bytes32 internal constant GUARD_STORAGE_SLOT = 0x4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8;
+
+
+
+    function setGuard(address guard) external authorized {
+        bytes32 slot = GUARD_STORAGE_SLOT;
+
+        assembly {
+            sstore(slot, guard)
+        }
+        emit ChangedGuard(guard);
+    }
+
+    function getGuard() internal view returns (address guard) {
+        bytes32 slot = GUARD_STORAGE_SLOT;
+
+        assembly {
+            guard := sload(slot)
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+import "../common/Enum.sol";
+import "../common/SelfAuthorized.sol";
+import "./Executor.sol";
+
+
+
+
+contract ModuleManager is SelfAuthorized, Executor {
+    event EnabledModule(address module);
+    event DisabledModule(address module);
+    event ExecutionFromModuleSuccess(address indexed module);
+    event ExecutionFromModuleFailure(address indexed module);
+
+    address internal constant SENTINEL_MODULES = address(0x1);
+
+    mapping(address => address) internal modules;
+
+    function setupModules(address to, bytes memory data) internal {
+        require(modules[SENTINEL_MODULES] == address(0), "GS100");
+        modules[SENTINEL_MODULES] = SENTINEL_MODULES;
+        if (to != address(0))
+
+            require(execute(to, 0, data, Enum.Operation.DelegateCall, gasleft()), "GS000");
+    }
+
+
+
+
+
+    function enableModule(address module) public authorized {
+
+        require(module != address(0) && module != SENTINEL_MODULES, "GS101");
+
+        require(modules[module] == address(0), "GS102");
+        modules[module] = modules[SENTINEL_MODULES];
+        modules[SENTINEL_MODULES] = module;
+        emit EnabledModule(module);
+    }
+
+
+
+
+
+
+    function disableModule(address prevModule, address module) public authorized {
+
+        require(module != address(0) && module != SENTINEL_MODULES, "GS101");
+        require(modules[prevModule] == module, "GS103");
+        modules[prevModule] = modules[module];
+        modules[module] = address(0);
+        emit DisabledModule(module);
+    }
+
+
+
+
+
+
+    function execTransactionFromModule(
+        address to,
+        uint256 value,
+        bytes memory data,
+        Enum.Operation operation
+    ) public virtual returns (bool success) {
+
+        require(msg.sender != SENTINEL_MODULES && modules[msg.sender] != address(0), "GS104");
+
+        success = execute(to, value, data, operation, gasleft());
+        if (success) emit ExecutionFromModuleSuccess(msg.sender);
+        else emit ExecutionFromModuleFailure(msg.sender);
+    }
+
+
+
+
+
+
+    function execTransactionFromModuleReturnData(
+        address to,
+        uint256 value,
+        bytes memory data,
+        Enum.Operation operation
+    ) public returns (bool success, bytes memory returnData) {
+        success = execTransactionFromModule(to, value, data, operation);
+
+        assembly {
+
+            let ptr := mload(0x40)
+
+
+            mstore(0x40, add(ptr, add(returndatasize(), 0x20)))
+
+            mstore(ptr, returndatasize())
+
+            returndatacopy(add(ptr, 0x20), 0, returndatasize())
+
+            returnData := ptr
+        }
+    }
+
+
+
+    function isModuleEnabled(address module) public view returns (bool) {
+        return SENTINEL_MODULES != module && modules[module] != address(0);
+    }
+
+
+
+
+
+
+    function getModulesPaginated(address start, uint256 pageSize) external view returns (address[] memory array, address next) {
+
+        array = new address[](pageSize);
+
+
+        uint256 moduleCount = 0;
+        address currentModule = modules[start];
+        while (currentModule != address(0x0) && currentModule != SENTINEL_MODULES && moduleCount < pageSize) {
+            array[moduleCount] = currentModule;
+            currentModule = modules[currentModule];
+            moduleCount++;
+        }
+        next = currentModule;
+
+
+        assembly {
+            mstore(array, moduleCount)
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+import "../common/SelfAuthorized.sol";
+
+
+
+
+contract OwnerManager is SelfAuthorized {
+    event AddedOwner(address owner);
+    event RemovedOwner(address owner);
+    event ChangedThreshold(uint256 threshold);
+
+    address internal constant SENTINEL_OWNERS = address(0x1);
+
+    mapping(address => address) internal owners;
+    uint256 internal ownerCount;
+    uint256 internal threshold;
+
+
+
+
+    function setupOwners(address[] memory _owners, uint256 _threshold) internal {
+
+
+        require(threshold == 0, "GS200");
+
+        require(_threshold <= _owners.length, "GS201");
+
+        require(_threshold >= 1, "GS202");
+
+        address currentOwner = SENTINEL_OWNERS;
+        for (uint256 i = 0; i < _owners.length; i++) {
+
+            address owner = _owners[i];
+            require(owner != address(0) && owner != SENTINEL_OWNERS && owner != address(this) && currentOwner != owner, "GS203");
+
+            require(owners[owner] == address(0), "GS204");
+            owners[currentOwner] = owner;
+            currentOwner = owner;
+        }
+        owners[currentOwner] = SENTINEL_OWNERS;
+        ownerCount = _owners.length;
+        threshold = _threshold;
+    }
+
+
+
+
+
+
+    function addOwnerWithThreshold(address owner, uint256 _threshold) public authorized {
+
+        require(owner != address(0) && owner != SENTINEL_OWNERS && owner != address(this), "GS203");
+
+        require(owners[owner] == address(0), "GS204");
+        owners[owner] = owners[SENTINEL_OWNERS];
+        owners[SENTINEL_OWNERS] = owner;
+        ownerCount++;
+        emit AddedOwner(owner);
+
+        if (threshold != _threshold) changeThreshold(_threshold);
+    }
+
+
+
+
+
+
+
+    function removeOwner(
+        address prevOwner,
+        address owner,
+        uint256 _threshold
+    ) public authorized {
+
+        require(ownerCount - 1 >= _threshold, "GS201");
+
+        require(owner != address(0) && owner != SENTINEL_OWNERS, "GS203");
+        require(owners[prevOwner] == owner, "GS205");
+        owners[prevOwner] = owners[owner];
+        owners[owner] = address(0);
+        ownerCount--;
+        emit RemovedOwner(owner);
+
+        if (threshold != _threshold) changeThreshold(_threshold);
+    }
+
+
+
+
+
+
+
+    function swapOwner(
+        address prevOwner,
+        address oldOwner,
+        address newOwner
+    ) public authorized {
+
+        require(newOwner != address(0) && newOwner != SENTINEL_OWNERS && newOwner != address(this), "GS203");
+
+        require(owners[newOwner] == address(0), "GS204");
+
+        require(oldOwner != address(0) && oldOwner != SENTINEL_OWNERS, "GS203");
+        require(owners[prevOwner] == oldOwner, "GS205");
+        owners[newOwner] = owners[oldOwner];
+        owners[prevOwner] = newOwner;
+        owners[oldOwner] = address(0);
+        emit RemovedOwner(oldOwner);
+        emit AddedOwner(newOwner);
+    }
+
+
+
+
+
+    function changeThreshold(uint256 _threshold) public authorized {
+
+        require(_threshold <= ownerCount, "GS201");
+
+        require(_threshold >= 1, "GS202");
+        threshold = _threshold;
+        emit ChangedThreshold(threshold);
+    }
+
+    function getThreshold() public view returns (uint256) {
+        return threshold;
+    }
+
+    function isOwner(address owner) public view returns (bool) {
+        return owner != SENTINEL_OWNERS && owners[owner] != address(0);
+    }
+
+
+
+    function getOwners() public view returns (address[] memory) {
+        address[] memory array = new address[](ownerCount);
+
+
+        uint256 index = 0;
+        address currentOwner = owners[SENTINEL_OWNERS];
+        while (currentOwner != SENTINEL_OWNERS) {
+            array[index] = currentOwner;
+            currentOwner = owners[currentOwner];
+            index++;
+        }
+        return array;
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+contract Enum {
+    enum Operation {Call, DelegateCall}
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+contract EtherPaymentFallback {
+    event SafeReceived(address indexed sender, uint256 value);
+
+
+    receive() external payable {
+        emit SafeReceived(msg.sender, msg.value);
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+contract SecuredTokenTransfer {
+
+
+
+
+    function transferToken(
+        address token,
+        address receiver,
+        uint256 amount
+    ) internal returns (bool transferred) {
+
+        bytes memory data = abi.encodeWithSelector(0xa9059cbb, receiver, amount);
+
+        assembly {
+
+
+            let success := call(sub(gas(), 10000), token, 0, add(data, 0x20), mload(data), 0, 0x20)
+            switch returndatasize()
+                case 0 {
+                    transferred := success
+                }
+                case 0x20 {
+                    transferred := iszero(or(iszero(success), iszero(mload(0))))
+                }
+                default {
+                    transferred := 0
+                }
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+contract SelfAuthorized {
+    function requireSelfCall() private view {
+        require(msg.sender == address(this), "GS031");
+    }
+
+    modifier authorized() {
+
+        requireSelfCall();
+        _;
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+contract SignatureDecoder {
+
+
+
+
+    function signatureSplit(bytes memory signatures, uint256 pos)
+        internal
+        pure
+        returns (
+            uint8 v,
+            bytes32 r,
+            bytes32 s
+        )
+    {
+
+
+
+
+        assembly {
+            let signaturePos := mul(0x41, pos)
+            r := mload(add(signatures, add(signaturePos, 0x20)))
+            s := mload(add(signatures, add(signaturePos, 0x40)))
+
+
+
+
+
+            v := and(mload(add(signatures, add(signaturePos, 0x41))), 0xff)
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+
+contract Singleton {
+
+
+    address private singleton;
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+
+contract StorageAccessible {
+
+    function getStorageAt(uint256 offset, uint256 length) public view returns (bytes memory) {
+        bytes memory result = new bytes(length * 32);
+        for (uint256 index = 0; index < length; index++) {
+
+            assembly {
+                let word := sload(add(offset, index))
+                mstore(add(add(result, 0x20), mul(index, 0x20)), word)
+            }
+        }
+        return result;
+    }
+
+
+    function simulateAndRevert(address targetContract, bytes memory calldataPayload) external {
+
+        assembly {
+            let success := delegatecall(gas(), targetContract, add(calldataPayload, 0x20), mload(calldataPayload), 0, 0)
+
+            mstore(0x00, success)
+            mstore(0x20, returndatasize())
+            returndatacopy(0x40, 0, returndatasize())
+            revert(0, add(returndatasize(), 0x40))
+        }
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+
+library GnosisSafeMath {
+
+    function mul(uint256 a, uint256 b) internal pure returns (uint256) {
+
+
+
+        if (a == 0) {
+            return 0;
+        }
+
+        uint256 c = a * b;
+        require(c / a == b);
+
+        return c;
+    }
+
+
+    function sub(uint256 a, uint256 b) internal pure returns (uint256) {
+        require(b <= a);
+        uint256 c = a - b;
+
+        return c;
+    }
+
+
+    function add(uint256 a, uint256 b) internal pure returns (uint256) {
+        uint256 c = a + b;
+        require(c >= a);
+
+        return c;
+    }
+
+
+    function max(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a >= b ? a : b;
+    }
+}
+
+
+pragma solidity >=0.7.0 <0.9.0;
+
+contract ISignatureValidatorConstants {
+
+    bytes4 internal constant EIP1271_MAGIC_VALUE = 0x20c13b0b;
+}
+
+abstract contract ISignatureValidator is ISignatureValidatorConstants {
+
+    function isValidSignature(bytes memory _data, bytes memory _signature) public view virtual returns (bytes4);
+}

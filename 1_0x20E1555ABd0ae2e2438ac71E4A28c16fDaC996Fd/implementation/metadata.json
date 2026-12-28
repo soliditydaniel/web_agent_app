@@ -1,0 +1,11 @@
+{
+  "address": "0xff51a5898e281db6dfc7855790607438df2ca44b",
+  "chain_id": 1,
+  "chain_name": "ethereum",
+  "delegation_address": null,
+  "found": true,
+  "is_eip7702": false,
+  "is_wallet": false,
+  "source_type": "cached",
+  "status": "cached"
+}

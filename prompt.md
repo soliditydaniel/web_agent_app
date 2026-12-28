@@ -773,7 +773,7 @@ No introduction, historical transaction hash, post-PIN evidence, deployment PoC,
 
 `PIN blocks: <chain>: latest`
 
-`Source unavailable: <exact 0x addresses of required contracts for which source acquisition failed, comma-separated; or none>`
+`Source unavailable: <semicolon-separated entries; each entry is either a literal 0x address or "OPEN-ADDRESS: <short description of the required contract>"; or "none">`
 
 Do not add any other content to Appendix A.
 

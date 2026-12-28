@@ -1,0 +1,23 @@
+[Unit]
+Description=DeepSeek contract audit worker
+After=network-online.target tigervncserver@:1.service
+Wants=network-online.target
+Requires=tigervncserver@:1.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/web-exp-app
+Environment=PYTHONUNBUFFERED=1
+Environment=PLAYWRIGHT_CDP_URL=http://127.0.0.1:9222
+EnvironmentFile=-/home/web-exp-app/.env
+ExecStartPre=/home/web-exp-app/start_browser.sh
+ExecStart=/usr/bin/python3 /home/web-exp-app/main.py --output-root /home/web-exp-app
+Restart=always
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

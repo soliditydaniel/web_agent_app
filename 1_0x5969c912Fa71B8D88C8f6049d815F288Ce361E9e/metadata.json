@@ -1,0 +1,14 @@
+{
+  "address": "0x5969c912fa71b8d88c8f6049d815f288ce361e9e",
+  "chain_id": 1,
+  "chain_name": "ethereum",
+  "contract_role": "proxy",
+  "delegation_address": null,
+  "found": true,
+  "implementation_address": "0x41675c099f32341bf84bfc5382af534df5c7461a",
+  "is_eip7702": false,
+  "is_wallet": false,
+  "source_type": "verified",
+  "status": "verified",
+  "used_etherscan_fallback": false
+}
