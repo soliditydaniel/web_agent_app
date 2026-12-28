@@ -1,6 +1,0 @@
-{
-  "address": "0x6D4A5EeCE08C7551aa6f2F2987e24DCAcD57998C",
-  "callback": "http://65.109.83.154:5000/api/save_audit",
-  "chain_id": 1,
-  "chain_name": "ethereum"
-}
